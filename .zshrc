@@ -712,6 +712,69 @@ az-logs() {
 # --- /Azure Function App helpers ---
 ## /Azure products
 
+## Documents backup
+#   backup            syncs ~/Documents with the backup drive (discovered at runtime)
+#   backup SRC DST    syncs SRC to DST instead (both required, must not be nested)
+#   Bash-compatible; also works under sudo (synced files stay owned by the invoking user).
+backup() {
+  local src dst ans
+
+  case $# in
+    0) src="$HOME/Documents"; dst="" ;;
+    2) src="$1"; dst="$2" ;;
+    *) echo "Usage: backup [SOURCE DESTINATION]" >&2
+       return 2 ;;
+  esac
+
+  if [ -z "$dst" ]; then
+    # Discovery: a mounted drive under /media or /mnt that holds a Documents/ directory
+    local candidates=()
+    local d
+    while IFS= read -r d; do
+      [ -n "$d" ] && mountpoint -q "$(dirname "$d")" && candidates+=("$d")
+    done < <(find /media /mnt -maxdepth 3 -type d -name Documents 2>/dev/null)
+
+    case ${#candidates[@]} in
+      0) echo "backup: no backup drive found (need a drive under /media or /mnt with a Documents/ directory)" >&2
+         return 1 ;;
+      1) dst="${candidates[*]}" ;;
+      *) echo "backup: more than one candidate found; pass one explicitly:" >&2
+         for d in "${candidates[@]}"; do echo "  $d" >&2; done
+         return 1 ;;
+    esac
+  fi
+
+  # Trailing slashes: sync the contents of SRC into DST, without nesting
+  src="${src%/}/"
+  dst="${dst%/}/"
+
+  if [ ! -d "${src%/}" ]; then
+    echo "backup: SOURCE is not a directory: ${src%/}" >&2
+    return 1
+  fi
+  if [ -e "${dst%/}" ] && [ ! -d "${dst%/}" ]; then
+    echo "backup: DESTINATION exists and is not a directory: ${dst%/}" >&2
+    return 1
+  fi
+  case "$dst" in "$src"*) echo "backup: DESTINATION must not be inside SOURCE" >&2; return 1 ;; esac
+  case "$src" in "$dst"*) echo "backup: SOURCE must not be inside DESTINATION" >&2; return 1 ;; esac
+
+  echo "backup: syncing ${src} -> ${dst} — proceed? [y/N] " >&2
+  read -r ans
+  case "$ans" in y|Y) ;; *) echo "backup: aborted" >&2; return 1 ;; esac
+
+  # -a archive, -i show which files change, --info=progress2 overall progress bar with ETA,
+  # --delete makes both trees identical, --partial keeps progress if interrupted
+  if [ "$(id -u)" -eq 0 ] && [ -n "${SUDO_USER:-}" ]; then
+    # Running as root: keep synced files owned by the invoking user
+    rsync -ai --info=progress2 --delete --partial --human-readable \
+      --chown="${SUDO_USER}:$(id -gn "$SUDO_USER")" "$src" "$dst"
+  else
+    rsync -ai --info=progress2 --delete --partial --human-readable "$src" "$dst"
+  fi
+}
+## /Documents backup
+
 ## Completion
 # Complete external git-* subcommands
 zstyle ':completion:*:*:git:*' user-commands ${${(k)commands[(I)git-*]}#git-}
