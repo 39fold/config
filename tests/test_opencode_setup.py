@@ -1,109 +1,27 @@
 """Check model selection without SSH, Ollama, or changes to user configuration."""
 
-import copy
 import fnmatch
-import io
 import json
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
-from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'opencode_setup.sh'
-SELECTION = SCRIPT.read_text().split("<<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
 
 
-class ModelSelectionTests(unittest.TestCase):
-    def select(self, reported_context, *, existing=False):
-        build = 'qwen3.8:27b'
-        plan = 'qwen4-opencode-1024k:35b-a3b' if existing else 'qwen4:35b-a3b'
-        models = {}
-        for mid, maximum in [(build, 262144), (plan, 1048576)]:
-            models[mid] = {
-                'capabilities': ['completion', 'tools'],
-                'model_info': {
-                    'general.architecture': 'qwen',
-                    'qwen.context_length': maximum,
-                },
-                'parameters': 'num_ctx 65536',
-            }
-        if existing:
-            models[plan]['parameters'] = 'num_ctx ' + reported_context
-        creates = []
-
-        def urlopen(request, timeout):
-            payload = json.loads(request.data)
-            if request.full_url.endswith('/api/show'):
-                result = models[payload['model']]
-            else:
-                self.assertTrue(request.full_url.endswith('/api/create'))
-                self.assertEqual(payload['stream'], False)
-                self.assertEqual(set(payload['parameters']), {'num_ctx'})
-                creates.append(payload)
-                info = copy.deepcopy(models[payload['from']])
-                value = str(payload['parameters']['num_ctx'])
-                if payload['parameters']['num_ctx'] == 1048576:
-                    value = reported_context
-                info['parameters'] = 'num_ctx                        ' + value
-                models[payload['model']] = info
-                result = {'status': 'success'}
-            return io.StringIO(json.dumps(result))
-
-        listing = json.dumps({'data': [{'id': mid} for mid in models]})
-        # Manual selection also covers reusing an alias left by a previous run.
-        argv = ['-', listing, '2', '1', '2', 'max']
-        output, errors = io.StringIO(), io.StringIO()
-        status = 0
-        with patch.object(sys, 'argv', argv), \
-                patch('urllib.request.urlopen', urlopen), \
-                redirect_stdout(output), redirect_stderr(errors):
-            try:
-                exec(compile(SELECTION, str(SCRIPT), 'exec'), {})
-            except SystemExit as error:
-                status = error.code
-
-        self.creates = creates
-        self.errors = errors.getvalue()
-        if status:
-            self.assertEqual(status, 1)
-            return None
-        entries, build_alias, plan_alias = output.getvalue().strip().split('|||')
-        models = json.loads('{' + entries + '}')
-        self.assertEqual(build_alias, 'qwen3.8-opencode-256k:27b')
-        self.assertEqual(plan_alias, 'qwen4-opencode-1024k:35b-a3b')
-        self.assertEqual(models[build_alias]['limit']['context'], 262144)
-        self.assertEqual(models[plan_alias]['limit']['context'], 1048576)
-        return models
-
-    def test_million_token_context_accepts_equivalent_numeric_formats(self):
-        for value in ['1048576', '1048576.0', '1.048576e+06', '1.048576E+6']:
-            with self.subTest(value=value):
-                self.assertIsNotNone(self.select(value), self.errors)
-                self.assertEqual(
-                    [call['parameters']['num_ctx'] for call in self.creates],
-                    [262144, 1048576],
-                )
-
-    def test_existing_alias_accepts_scientific_notation_without_recreation(self):
-        self.assertIsNotNone(self.select('1.048576e+06', existing=True), self.errors)
-        self.assertEqual(len(self.creates), 1)
-        self.assertEqual(self.creates[0]['from'], 'qwen3.8:27b')
-
-    def test_wrong_fractional_or_invalid_values_still_fail(self):
-        for value in [
-            '65536', '1.048575e+06', '1048576.5',
-            '1048576.0000000000000001', 'NaN', 'sNaN', 'Infinity',
-            '-Infinity', 'null', '"1048576"', '',
-        ]:
-            with self.subTest(value=value):
-                self.assertIsNone(self.select(value))
-                self.assertIn('did not retain num_ctx=1048576', self.errors)
-                self.assertIn('reported:', self.errors)
+def model(maximum, billions, thinking=False):
+    return {
+        'capabilities': ['completion', 'tools'] + (['thinking'] if thinking else []),
+        'model_info': {
+            'general.architecture': 'example',
+            'example.context_length': maximum,
+            'general.parameter_count': billions * 10**9,
+        },
+        'parameters': 'num_ctx 65536',
+    }
 
 
 class SetupTests(unittest.TestCase):
@@ -134,28 +52,52 @@ key.write_text('disposable key fixture')
 key.with_suffix('.pub').write_text('disposable public key fixture')
 ''')
         self.command('ssh-copy-id', '')
-        self.command('curl', '''
-print(json.dumps({'data': [{'id': 'qwen3.8:27b'}, {'id': 'qwen4:35b-a3b'}]}))
-''')
-        (self.root / 'sitecustomize.py').write_text('''
-import io, json, urllib.request
-models = {'qwen3.8:27b': (262144, 65536), 'qwen4:35b-a3b': (1048576, 65536)}
+        self.inventory = {
+            'qwen3.8:27b': model(262144, 27),
+            'qwen4:35b-a3b': model(1048576, 56, thinking=True),
+        }
+        self.create_log = self.root / 'creates.jsonl'
+        (self.root / 'sitecustomize.py').write_text(r'''
+import io, json, os, urllib.request
+from pathlib import Path
+
+models = json.loads(Path('inventory.json').read_text())
+
 def urlopen(request, timeout):
-    payload = json.loads(request.data)
-    if request.full_url.endswith('/api/create'):
-        models[payload['model']] = (models[payload['from']][0], payload['parameters']['num_ctx'])
+    assert request.full_url.startswith('http://127.0.0.1:11434/')
+    assert 0 < timeout <= 60
+    if request.full_url.endswith('/api/tags'):
+        assert request.get_method() == 'GET'
+        result = {'models': [{'name': mid, 'details': info.get('details', {})}
+                             for mid, info in models.items()]}
+    elif request.full_url.endswith('/api/create'):
+        payload = json.loads(request.data)
+        assert payload['stream'] is False
+        assert set(payload['parameters']) == {'num_ctx'}
+        with open('creates.jsonl', 'a') as log:
+            log.write(json.dumps(payload) + '\n')
+        context = payload['parameters']['num_ctx']
+        value = os.environ.get('TEST_REPORTED_CONTEXT', '1.048576e+06') if context == 1048576 else str(context)
+        models[payload['model']] = dict(models[payload['from']], parameters='num_ctx   ' + value)
+        models[payload['model']]['serving_context_length'] = int(os.environ.get('TEST_SERVING', context))
         result = {'status': 'success'}
     elif request.full_url.endswith('/api/show'):
-        maximum, context = models[payload['model']]
-        value = '1.048576e+06' if context == 1048576 else str(context)
-        result = {'capabilities': ['completion', 'tools'],
-                  'model_info': {'general.architecture': 'qwen', 'qwen.context_length': maximum},
-                  'parameters': 'num_ctx ' + value}
+        result = models[json.loads(request.data)['model']]
+        if result.get('unavailable'):
+            raise TimeoutError('model unavailable')
+        if result.pop('disappears', False):
+            response = io.StringIO(json.dumps(result))
+            result['unavailable'] = True
+            return response
     else:
         raise AssertionError('Unexpected API call: ' + request.full_url)
     return io.StringIO(json.dumps(result))
 urllib.request.urlopen = urlopen
 ''')
+
+    @property
+    def creates(self):
+        return [json.loads(line) for line in self.create_log.read_text().splitlines()]
 
     def command(self, name, body):
         script = self.bin / name
@@ -172,6 +114,7 @@ with open(os.environ['TEST_COMMAND_LOG'], 'a') as log:
         self.ssh_config.write_text(text)
 
     def run_setup(self, answers, success=True):
+        (self.root / 'inventory.json').write_text(json.dumps(self.inventory))
         result = subprocess.run(['zsh', '-f', str(self.script)], input=answers,
                                 text=True, capture_output=True, env=self.env,
                                 cwd=self.root, timeout=10)
@@ -180,6 +123,162 @@ with open(os.environ['TEST_COMMAND_LOG'], 'a') as log:
 
     def generated_config(self):
         return json.loads((self.config_dir / 'opencode.json').read_text())
+
+    def test_dynamic_recommendations_and_per_model_limits(self):
+        self.existing_ssh()
+        self.env.pop('OPENCODE_CONTEXT_LENGTH')
+        self.inventory = {
+            'team/coder:latest': dict(model(32768, 0), details={'parameter_size': '28.5B'}),
+            'new-reasoner:v2': dict(model(262144, 33, True), thinking={'values': ['low', 'medium', 'high']}),
+            'tiny-coder:small': model(1048576, 1),
+            'old-opencode-64k:v1': model(1048576, 70, True),
+        }
+        result = self.run_setup('y\n1\n\n\n')
+        self.assertIn('Recommended PLAN:  new-reasoner:v2', result.stdout)
+        self.assertIn('Recommended BUILD: team/coder:latest', result.stdout)
+        config = self.generated_config()
+        models = config['providers']['ollama']['models']
+        self.assertEqual(config['agents']['plan']['model'], 'ollama/new-reasoner-opencode-256k:v2')
+        self.assertEqual(config['agents']['build']['model'], 'ollama/team/coder-opencode-32k:latest')
+        self.assertEqual(models['team/coder-opencode-32k:latest'], {'limit': {'context': 32768}})
+        self.assertEqual(models['new-reasoner-opencode-256k:v2']['body'], {'reasoning_effort': 'medium'})
+        self.assertEqual([c['parameters']['num_ctx'] for c in self.creates], [32768, 262144])
+
+    def test_inventory_refresh_and_shared_model(self):
+        self.existing_ssh()
+        self.run_setup('y\n1\n1\n')
+        self.inventory = {'new-embedded-coder:latest': model(16384, 7)}
+        self.run_setup('y\n1\ny\n1\n')
+        config = self.generated_config()
+        for agent in config['agents'].values():
+            self.assertEqual(agent['model'], 'ollama/new-embedded-coder-opencode-16k:latest')
+        self.assertEqual(len(self.creates), 2)
+        self.assertEqual(set(config['providers']['ollama']['models']),
+                         {'new-embedded-coder:latest', 'new-embedded-coder-opencode-16k:latest'})
+
+    def test_all_compatible_tags_get_settings_without_more_server_writes(self):
+        self.existing_ssh()
+        self.inventory.update({
+            'other:latest': dict(model(262144, 7, True), serving_context_length=32768,
+                                 thinking={'values': ['low', 'high']}),
+            'other-opencode-128k:latest': dict(model(262144, 7, True),
+                                              parameters='num_ctx 1.31072e+05'),
+            'small:latest': model(8192, 3),
+            'no-window:latest': dict(model(65536, 2, True), parameters=''),
+            'vectors': {'capabilities': ['embedding']},
+        })
+        self.run_setup('y\n1\n1\n')
+        provider = self.generated_config()['providers']['ollama']
+        self.assertEqual(provider['body'], {'temperature': 0.2})
+        entries = provider['models']
+        alias = 'qwen4-opencode-1024k:35b-a3b'
+        self.assertEqual(set(entries), (set(self.inventory) - {'vectors'}) | {alias})
+        self.assertEqual(entries['other:latest'], {
+            'limit': {'context': 32768}, 'body': {'reasoning_effort': 'low'}})
+        self.assertEqual(entries['other-opencode-128k:latest']['limit']['context'], 131072)
+        self.assertEqual(entries['small:latest'], {'limit': {'context': 8192}})
+        self.assertEqual(entries['no-window:latest'], {'body': {'reasoning_effort': 'medium'}})
+        self.assertEqual(entries['qwen4:35b-a3b']['limit']['context'], 65536)
+        self.assertEqual(entries[alias]['limit']['context'], 1048576)
+        self.assertEqual([c['model'] for c in self.creates], [alias])
+
+    def test_mismatched_serving_limit_does_not_replace_active_config(self):
+        self.existing_ssh()
+        self.config_dir.mkdir(parents=True)
+        path = self.config_dir / 'opencode.json'
+        path.write_text('previous')
+        self.env['TEST_SERVING'] = '65536'
+        result = self.run_setup('y\n1\ny\n1\n', success=False)
+        self.assertIn('serves 65536', result.stderr)
+        self.assertEqual(path.read_text(), 'previous')
+
+    def test_manual_list_skips_unusable_models_and_keeps_stable_indices(self):
+        self.existing_ssh()
+        self.inventory = {
+            'missing': {'unavailable': True},
+            'vectors': {'capabilities': ['embedding', 'tools']},
+            'a': dict(model(4096, 7, True), thinking={'values': [False, True]}),
+            'chat': {'capabilities': ['completion']},
+            'ambiguous': dict(model(1, 0), model_info={'a.context_length': 8, 'b.context_length': 16}),
+            'b': dict(model(8192, 8, True), model_info={'custom.context_length': 8192},
+                      thinking={'values': [False, 'off', 'low', 'high', 'xhigh']}),
+        }
+        result = self.run_setup('y\n1\n2\n1\n2\n')
+        for mid in ('missing', 'vectors', 'chat', 'ambiguous'):
+            self.assertIn('Skipping ' + mid, result.stderr)
+        self.assertIn('1) a (', result.stdout)
+        self.assertIn('2) b (', result.stdout)
+        config = self.generated_config()
+        self.assertEqual(config['agents']['plan']['model'], 'ollama/a-opencode-4k:latest')
+        self.assertEqual(config['agents']['build']['model'], 'ollama/b-opencode-8k:latest')
+        models = config['providers']['ollama']['models']
+        self.assertEqual(models['a-opencode-4k:latest']['body']['reasoning_effort'], 'medium')
+        self.assertEqual(models['b-opencode-8k:latest']['body']['reasoning_effort'], 'low')
+
+    def test_no_eligible_models_or_invalid_selection_never_creates_aliases(self):
+        self.existing_ssh()
+        self.run_setup('y\n1\n2\n0\n1\n', success=False)
+        self.inventory = {'only': {'capabilities': ['embedding']}}
+        result = self.run_setup('y\n1\n1\n', success=False)
+        self.assertIn('No Ollama models', result.stderr)
+        self.assertFalse(self.create_log.exists())
+        self.assertFalse((self.config_dir / 'opencode.json').exists())
+
+    def test_numeric_context_validated_for_both_before_creating(self):
+        self.existing_ssh()
+        self.env['OPENCODE_CONTEXT_LENGTH'] = '300000'
+        self.run_setup('y\n1\n2\n1\n2\n', success=False)
+        self.assertFalse(self.create_log.exists())
+        self.env['OPENCODE_CONTEXT_LENGTH'] = '50000'
+        self.run_setup('y\n1\n2\n1\n2\n')
+        self.assertEqual([c['parameters']['num_ctx'] for c in self.creates], [50000, 50000])
+        self.assertIn('50000tokens', self.generated_config()['model'])
+
+    def test_model_removed_during_selection_preserves_existing_configuration(self):
+        self.existing_ssh()
+        self.config_dir.mkdir(parents=True)
+        path = self.config_dir / 'opencode.json'
+        path.write_text('previous')
+        self.inventory['qwen4:35b-a3b']['disappears'] = True
+        result = self.run_setup('y\n1\ny\n2\n2\n1\n', success=False)
+        self.assertIn('Cannot recheck qwen4:35b-a3b', result.stderr)
+        self.assertFalse(self.create_log.exists())
+        self.assertEqual(path.read_text(), 'previous')
+
+    def test_million_token_context_accepts_equivalent_numeric_formats(self):
+        self.existing_ssh()
+        for value in ['1048576', '1048576.0', '1.048576e+06', '1.048576E+6']:
+            with self.subTest(value=value):
+                self.env['TEST_REPORTED_CONTEXT'] = value
+                confirm = 'y\n' if (self.config_dir / 'opencode.json').exists() else ''
+                self.run_setup('y\n1\n' + confirm + '2\n2\n1\n')
+                self.assertEqual([c['parameters']['num_ctx'] for c in self.creates[-2:]], [262144, 1048576])
+                models = self.generated_config()['providers']['ollama']['models']
+                self.assertEqual(models['qwen3.8-opencode-256k:27b']['limit']['context'], 262144)
+                self.assertEqual(models['qwen4-opencode-1024k:35b-a3b']['limit']['context'], 1048576)
+
+    def test_existing_alias_accepts_scientific_notation_without_recreation(self):
+        self.existing_ssh()
+        self.inventory['qwen4-opencode-1024k:35b-a3b'] = dict(
+            self.inventory.pop('qwen4:35b-a3b'), parameters='num_ctx 1.048576e+06')
+        self.run_setup('y\n1\n2\n2\n1\n')
+        self.assertEqual(len(self.creates), 1)
+        self.assertEqual(self.creates[0]['from'], 'qwen3.8:27b')
+        self.assertEqual(self.generated_config()['agents']['plan']['model'], 'ollama/qwen4-opencode-1024k:35b-a3b')
+
+    def test_wrong_fractional_or_invalid_values_still_fail(self):
+        self.existing_ssh()
+        for value in [
+            '65536', '1.048575e+06', '1048576.5',
+            '1048576.0000000000000001', 'NaN', 'sNaN', 'Infinity',
+            '-Infinity', 'null', '"1048576"', '',
+        ]:
+            with self.subTest(value=value):
+                self.env['TEST_REPORTED_CONTEXT'] = value
+                result = self.run_setup('y\n1\n2\n2\n1\n', success=False)
+                self.assertIn('did not retain num_ctx=1048576', result.stderr)
+                self.assertIn('reported:', result.stderr)
+                self.assertFalse((self.config_dir / 'opencode.json').exists())
 
     def test_fresh_setup_creates_both_global_files_and_valid_ssh_config(self):
         self.run_setup('new.example\ntester\n\n3\n1\n')
@@ -337,13 +436,14 @@ with open(os.environ['TEST_COMMAND_LOG'], 'a') as log:
                 self.assertEqual(effect(agent, 'edit', path), 'deny')
             self.assertEqual(effect(agent, 'edit', 'deno.lock'), 'deny')
 
-    def test_generated_config_uses_model_defaults_without_sampling_overrides(self):
+    def test_config_sets_low_temperature_and_model_specific_thinking(self):
         self.existing_ssh()
         self.run_setup('y\n1\n1\n')
         config = self.generated_config()
         models = config['providers']['ollama']['models']
-        for entry in models.values():
-            self.assertEqual(set(entry), {'limit'})
+        self.assertEqual(config['providers']['ollama']['body'], {'temperature': 0.2})
+        self.assertEqual(config['model'], config['agents']['build']['model'])
+        self.assertEqual(models['qwen4-opencode-1024k:35b-a3b']['body'], {'reasoning_effort': 'medium'})
         for agent in config['agents'].values():
             self.assertNotIn('#', agent['model'])
             self.assertIn(agent['model'].removeprefix('ollama/'), models)
@@ -360,7 +460,7 @@ with open(os.environ['TEST_COMMAND_LOG'], 'a') as log:
         self.run_setup('y\n1\ny\n1\n')
         config = self.generated_config()
         self.assertNotIn('zero-temperature', json.dumps(config))
-        self.assertNotIn('temperature', json.dumps(config))
+        self.assertEqual(config['providers']['ollama']['body']['temperature'], 0.2)
 
 
 if __name__ == '__main__':

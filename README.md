@@ -4,75 +4,33 @@ A set of utilities and configurations that make my life easier
 
 ## `opencode_setup.sh`
 
-Set up OpenCode V2 to use an Ollama server over SSH. Requires Zsh, Python 3,
-curl, and SSH.
+Configure OpenCode V2 for Ollama over SSH. Requires Zsh, Python 3 and SSH.
 
-Keep an SSH tunnel to Ollama at `127.0.0.1:11434` open during model selection
-and use. If the `server` SSH host is already configured, start it with
-`ssh -fN server`.
+1. Run `zsh opencode_setup.sh` to configure or reuse the SSH host `server`.
+2. Before model selection, run `ssh -fN server` in another terminal if the
+   tunnel to `127.0.0.1:11434` is closed. Keep it open while using OpenCode.
+3. Generate `opencode.json`, optionally with `AGENTS.md`. Press Enter for
+   recommended models or choose `2` to select Plan and Build manually.
+4. Press Enter for each model’s maximum context. **Large windows can exhaust
+   server memory.** Enter a smaller size both models support, or start setup
+   with `OPENCODE_CONTEXT_LENGTH=65536 zsh opencode_setup.sh`.
 
-1. From this repository, run `zsh opencode_setup.sh`.
-2. Choose `opencode.json` or both files. Confirm regeneration when prompted.
-3. Select the Build and Plan models, then choose a context size:
+| Mode            | Recommendation                               | Permissions                                |
+| --------------- | -------------------------------------------- | ------------------------------------------ |
+| Build (default) | Favours larger models and coding specialists | Edits files and asks before shell commands |
+| Plan            | Favours thinking support, then model size    | Read and search only                       |
 
-| Context input | Result                             |
-| ------------- | ---------------------------------- |
-| Enter         | Keep the 65,536-token default      |
-| `131072`      | Use 131,072 tokens for both models |
-| `max`         | Use each model's reported maximum  |
+Setup configures every tag with completion, tools and a known context maximum.
+It uses the served context, temperature `0.2` and medium thinking where
+supported. Only the selected models get verified context aliases. Switch with
+`/models` and check the loaded context with `ollama ps` on the server.
 
-Any positive token count is accepted if both models support it. Larger contexts
-need more server memory; setup checks model support, not available memory.
+OpenCode discovers new models automatically. Rerun setup to refresh settings and
+recommendations. Files go in `~/.config/opencode/` or
+`$XDG_CONFIG_HOME/opencode/` if set. Setup backs up legacy
+`~/.opencode/opencode.json` after successful generation.
 
-To skip the context prompt, set the size when starting setup:
-
-```sh
-OPENCODE_CONTEXT_LENGTH=max zsh opencode_setup.sh
-```
-
-Setup creates model aliases such as `qwen3.8-opencode-128k:27b`, keeping Ollama
-and OpenCode context limits aligned. Original models and old aliases remain
-available. These aliases override the server context default.
-
-After setup, select the new alias in OpenCode's `/models` picker. Once it loads,
-run `ollama ps` on the server and check that `CONTEXT` matches your choice. To
-change the size later, rerun setup and select the new alias.
-
-Both files are saved in `~/.config/opencode/` (or `$XDG_CONFIG_HOME/opencode/`
-when set). After generating `opencode.json`, setup moves any old
-`~/.opencode/opencode.json` to a uniquely named backup so it cannot override
-the new settings. Existing files require confirmation before regeneration.
-
-Build allows ordinary edits and asks before running shell commands. Plan uses
-native read/search tools; shell commands and delegation are disabled. Native
-file reads of `.env` and `.env.*` are blocked, as are edits to those files and
-`*.lock` files. Review shell commands before approving them, since file rules
-do not restrict shell access.
-Both agents use the selected Ollama model's saved sampling and thinking
-defaults, with a 100-step limit. Setup changes only the model's context size.
-Choose the original published model to inherit its packaged defaults; custom
-models retain their own settings. For example, the published
-[Qwen3.8](https://huggingface.co/Qwen/Qwen3.8-27B#best-practices) and
-[Qwen4](https://huggingface.co/Qwen/Qwen4-35B-A3B#best-practices) thinking-mode
-recommendations use temperature `1.0`, `top_p=0.95`, and `top_k=20`.
-
-Regenerate `opencode.json` to remove an older zero-temperature variant. In an
-existing OpenCode session, select the model again through `/models`.
-
-**If you need to prompt `continue`:**
-
-- After many tool calls, the agent may have reached its
-  [100-step limit](https://opencode.ai/docs/agents/#steps). New user input
-  resets it.
-- If a response cuts off, check `finish_reason` (or Ollama's `done_reason`).
-  `length` indicates a length limit; `stop` can mean the model ended its turn or
-  hit a stop sequence.
-- Check `ollama show --parameters <alias>` for a `num_predict` output limit, and
-  check any output limit set by the client. Increasing context alone may not fix
-  early stopping.
-
-Run setup regression checks with `python3 -B -m unittest discover -s tests -v`.
-Tests use temporary files and mocked SSH/Ollama calls.
+Run regression tests with `python3 -B -m unittest discover -s tests -v`.
 
 ## `ocr.sh`[^1]
 

@@ -1,1 +1,48 @@
-.git
+# Ignore everything by default. Allow each new file and its parent directories.
+*
+
+# Repository files
+!/.gitignore
+!/AGENTS.md
+!/LICENSE
+!/README.md
+
+# Configuration
+!/.gitconfig
+!/.tmux.conf
+!/.zshrc
+!/kitty.conf
+!/Modelfile
+!/.codex/
+!/.codex/cheap.config.toml
+!/.codex/config.toml
+!/.codex/frontier.config.toml
+!/.codex/max.config.toml
+!/.hermes/
+!/.hermes/SOUL.md
+
+# Zsh completions
+!/.zsh/
+!/.zsh/completion/
+!/.zsh/completion/_asdf
+!/.zsh/completion/_codex
+!/.zsh/completion/_mix
+!/.zsh/completion/_odin
+!/.zsh/completion/_ollama
+!/.zsh/completion/_opencode
+!/.zsh/completion/_task
+!/.zsh/completion/_tmux
+!/.zsh/completion/_uv
+
+# Scripts and tests
+!/cmdollama.sh
+!/hermes_setup.sh
+!/ocr.sh
+!/opencode_setup.sh
+!/rewrite_history.py
+!/server_setup.sh
+!/stt.sh
+!/task.sh
+!/tts.sh
+!/tests/
+!/tests/test_opencode_setup.py
