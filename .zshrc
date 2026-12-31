@@ -131,11 +131,41 @@ export EDITOR="nvim"
 alias tmux='tmux -S "$HOME/.tmux/dev"'
 
 ## Show git status on ls
+unalias ls 2>/dev/null # Undoing Oh my Zsh's alias ls='ls --color=tty'
 function ls {
-  # If we’re inside a Git repository, show the short status first
-  git rev-parse --is-inside-work-tree &>/dev/null && git status --short --branch
-  # Run the real ls with whatever arguments were passed
-  command ls "$@"
+  emulate -L zsh
+
+  if (( $# )) || [[ ! -t 1 ]] || ! git rev-parse --show-toplevel &>/dev/null; then
+    command ls "$@"
+    return
+  fi
+
+  git --no-optional-locks status --short --branch
+
+  local -a files
+  local -A ignored
+  local name label
+
+  files=(*(N))
+  (( ${#files} )) || return 0
+
+  printf '%s\0' "${files[@]}" | git check-ignore -z --stdin |
+    while IFS= read -r -d '' name; do
+      ignored[$name]=1
+    done
+
+  for name in "${files[@]}"; do
+    label=${(V)name}
+    [[ -d $name ]] && label+=/
+
+    if [[ -n ${ignored[$name]} ]]; then
+      printf '\033[90m%s\033[0m\n' "$label"
+    elif [[ -d $name ]]; then
+      printf '\033[1;34m%s\033[0m\n' "$label"
+    else
+      print -r -- "$label"
+    fi
+  done
 }
 ## /Show git status on ls
 
