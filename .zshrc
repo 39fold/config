@@ -131,41 +131,49 @@ export EDITOR="nvim"
 alias tmux='tmux -S "$HOME/.tmux/dev"'
 
 ## Show git status on ls
-unalias ls 2>/dev/null # Undoing Oh my Zsh's alias ls='ls --color=tty'
+unalias ls 2>/dev/null # Replace Oh My Zsh's alias with the wrapper below.
 function ls {
   emulate -L zsh
 
-  if (( $# )) || [[ ! -t 1 ]] || ! git rev-parse --show-toplevel &>/dev/null; then
-    command ls "$@"
+  # Keep Git output out of pipes and listings with explicit options or paths.
+  if (( $# )) || [[ ! -t 1 ]] || ! command git rev-parse --show-toplevel &>/dev/null; then
+    command ls --color=auto "$@"
     return
   fi
 
-  git --no-optional-locks status --short --branch
+  command git --no-optional-locks --no-pager status --short --branch
 
   local -a files
   local -A ignored
-  local name label
-
+  local name ignored_output
+  local ignore_result result=0
   files=(*(N))
   (( ${#files} )) || return 0
 
-  printf '%s\0' "${files[@]}" | git check-ignore -z --stdin |
-    while IFS= read -r -d '' name; do
-      ignored[$name]=1
-    done
+  # NUL separators preserve spaces, newlines and other unusual filename bytes.
+  ignored_output=$(printf '%s\0' "${files[@]}" | command git check-ignore -z --stdin)
+  ignore_result=$?
+  if (( ignore_result > 1 )); then
+    command ls --color=auto
+    return
+  fi
+  for name in "${(@0)ignored_output}"; do
+    [[ -n $name ]] && ignored[$name]=1
+  done
 
   for name in "${files[@]}"; do
-    label=${(V)name}
-    [[ -d $name ]] && label+=/
-
     if [[ -n ${ignored[$name]} ]]; then
-      printf '\033[90m%s\033[0m\n' "$label"
-    elif [[ -d $name ]]; then
-      printf '\033[1;34m%s\033[0m\n' "$label"
+      printf '\033[90m'
+      {
+        command ls -d --color=never -- "$name" || result=$?
+      } always {
+        printf '\033[0m'
+      }
     else
-      print -r -- "$label"
+      command ls -d --color=auto -- "$name" || result=$?
     fi
   done
+  return $result
 }
 ## /Show git status on ls
 

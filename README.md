@@ -76,6 +76,13 @@ and [uv](https://docs.astral.sh/uv/) settings. Requires
 optional. The `yt-dlp` helpers require Node.js 22 or newer. Save it under
 `$HOME`.
 
+The `ls` wrapper uses GNU `ls` and its normal `LS_COLORS` colours. Bare `ls`
+in a terminal inside a working tree shows Git status followed by one entry per
+line, with Git-ignored files and directories greyed out. GNU `ls` handles filename
+quoting and file-type colours. Options, paths and redirected output use the normal
+listing without Git annotations; explicit `--color` options override the default
+`--color=auto`.
+
 ## `kitty.conf`
 
 [kitty](https://sw.kovidgoyal.net/kitty/) terminal. Requires
